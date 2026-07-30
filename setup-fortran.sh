@@ -19,6 +19,21 @@ sudo_wrapper() {
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/.github/compat/latest-versions.sh"
 
+# Fail if compiler+platform would only be available via emulation.
+# Add/remove new entries here as needed.
+check_emulation()
+{
+  local compiler=$1
+  local platform=$2
+
+  case "$compiler:$platform" in
+    gcc:mingw*arm64*|gcc:mingw*aarch64*|gcc:msys*arm64*|gcc:cygwin*arm64*)
+      echo "Error: Native GCC is not available on ARM64 Windows."
+      exit 1
+      ;;
+  esac
+}
+
 # Detect the current runner OS
 detect_runner_os()
 {
@@ -26,6 +41,12 @@ detect_runner_os()
   if [ -n "$ImageOS" ]; then
     # Normalize ImageOS to match compatibility matrix naming
     case "$ImageOS" in
+      macos26)
+        echo "macos-26"
+        ;;
+      macos26-intel)
+        echo "macos-26-intel"
+        ;;
       macos15)
         echo "macos-15"
         ;;
@@ -44,8 +65,11 @@ detect_runner_os()
       win22)
         echo "windows-2022"
         ;;
-      win25)
+      win25|win25-vs2026)
         echo "windows-2025"
+        ;;
+      win11-arm64)
+        echo "windows-11-arm"
         ;;
       *)
         # If not recognized, return as-is
@@ -131,6 +155,31 @@ install_environment_modules_apt() {
   echo "Environment modules set up completed."
 }
 
+setup_brew_linux()
+{
+  eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+  echo "/home/linuxbrew/.linuxbrew/bin" >> $GITHUB_PATH
+}
+
+install_gcc_brew_linux()
+{
+  local resolved_version=$1
+  setup_brew_linux
+  brew install --force gcc@${resolved_version}
+  # Add brew binutils to PATH (gcc-15+ requires newer assembler)
+  if [[ "$resolved_version" -ge 15 ]]; then
+    brew install --force binutils
+    binutils_dir=$(brew --prefix binutils)/bin
+    echo "$binutils_dir" >> $GITHUB_PATH
+  fi
+  bindir=$(brew --prefix)/bin
+  sudo_wrapper update-alternatives \
+    --install /usr/bin/gcc gcc ${bindir}/gcc-${resolved_version} 100 \
+    --slave /usr/bin/gfortran gfortran ${bindir}/gfortran-${resolved_version} \
+    --slave /usr/bin/gcov gcov ${bindir}/gcov-${resolved_version} \
+    --slave /usr/bin/g++ g++ ${bindir}/g++-${resolved_version}
+}
+
 install_gcc_brew()
 {
   local resolved_version=$version
@@ -151,10 +200,7 @@ install_gcc_brew()
 
 install_gcc_apt()
 {
-  local resolved_version=$version
-  if [ "$version" == "latest" ]; then
-    resolved_version=$(resolve_latest_version "gcc" "linux")
-  fi
+  local resolved_version=$1
 
   # Check whether the system gcc version is the version we are after.
   cur=$(apt show gcc 2>/dev/null | grep "Version" | cut -d':' -f3 | cut -d'-' -f1 || echo "")
@@ -166,10 +212,6 @@ install_gcc_apt()
       echo "GCC $resolved_version already installed"
       needs_install=0
     fi
-  else
-    # Install the PPA for installing other versions of gcc.
-    sudo_wrapper add-apt-repository --yes ppa:ubuntu-toolchain-r/test
-    sudo_wrapper apt-get update
   fi
 
   if [ "${needs_install}" == "1" ]; then
@@ -185,6 +227,7 @@ install_gcc_apt()
 
 install_gcc_choco()
 {
+  local platform=${1:-}
   local resolved_version=$version
   if [[ "$version" == "latest" ]]; then
     resolved_version=$(resolve_latest_version "gcc" "mingw")
@@ -267,21 +310,45 @@ install_gcc_choco()
 install_gcc()
 {
   local platform=$1
+  local linux_gcc_version=""
   case $platform in
     linux*)
-      install_gcc_apt
+      local resolved_version=$version
+      if [ "$version" == "latest" ]; then
+        resolved_version=$(resolve_latest_version "gcc" "linux")
+      fi
+
+      # Detect Ubuntu version
+      local ubuntu_version=""
+      if [ -f /etc/os-release ]; then
+        . /etc/os-release
+        if [[ "$ID" == "ubuntu" ]]; then
+          ubuntu_version="$VERSION_ID"
+        fi
+      fi
+
+      # Add PPA for additional GCC versions, then probe apt availability.
+      # GCC versions not in apt (e.g. gcc-15 on ubuntu-22.04/24.04) fall back to brew.
+      sudo_wrapper add-apt-repository --yes ppa:ubuntu-toolchain-r/test
+      sudo_wrapper apt-get update -q
+      if apt-cache show gcc-${resolved_version} &>/dev/null; then
+        install_gcc_apt "$resolved_version"
+      else
+        install_gcc_brew_linux "$resolved_version"
+      fi
+      linux_gcc_version="$resolved_version"
       ;;
     darwin*)
       install_gcc_brew
       ;;
     mingw*)
-      install_gcc_choco
+      install_gcc_choco "$platform"
       ;;
     msys*)
-      install_gcc_choco
+      install_gcc_choco "$platform"
       ;;
     cygwin*)
-      install_gcc_choco
+      install_gcc_choco "$platform"
       ;;
     *)
       echo "Unsupported platform: $platform"
@@ -289,9 +356,120 @@ install_gcc()
       ;;
   esac
 
-  export FC="gfortran"
-  export CC="gcc"
-  export CXX="g++"
+  # Use versioned executables on Linux: brew may install a newer gcc as a build
+  # dependency and link it as the unversioned 'gfortran' in the brew bin dir,
+  # which is prepended to PATH and would shadow the requested version.
+  if [[ -n "$linux_gcc_version" ]]; then
+    export FC="gfortran-${linux_gcc_version}"
+    export CC="gcc-${linux_gcc_version}"
+    export CXX="g++-${linux_gcc_version}"
+  else
+    export FC="gfortran"
+    export CC="gcc"
+    export CXX="g++"
+  fi
+}
+
+detect_aocc_root()
+{
+  if [ -n "$AOCC_ROOT" ] && [ -d "$AOCC_ROOT" ]; then
+    echo "$AOCC_ROOT"
+    return
+  fi
+
+  if [ -d /opt/AMD ]; then
+    local candidate
+    candidate=$(ls -d /opt/AMD/aocc-compiler-* 2>/dev/null | sort -V | tail -n 1 || true)
+    if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+      echo "$candidate"
+      return
+    fi
+  fi
+
+  echo ""
+}
+
+install_aocc_linux()
+{
+  local root
+  root=$(detect_aocc_root)
+
+  # Resolve requested AOCC version
+  local resolved_version=$version
+  if [ "$resolved_version" = "latest" ]; then
+    resolved_version=$(resolve_latest_version "aocc" "linux")
+  fi
+
+  local aocc_deb
+  local aocc_url
+  local aocc_sha256
+
+  case "$resolved_version" in
+    5.1.0)
+      aocc_deb="aocc-compiler-5.1.0_1_amd64.deb"
+      aocc_url="https://download.amd.com/developer/eula/aocc/aocc-5-1/${aocc_deb}"
+      aocc_sha256="42f9ed0713a8fe269d5a5b40b1992a5380ff59b4441e58d38eb9f27df5bfe6df"
+      ;;
+    *)
+      echo "Unsupported AOCC version: $resolved_version"
+      exit 1
+      ;;
+  esac
+
+  if [ -z "$root" ]; then
+    require_fetch
+
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    cd "$tmp_dir" || exit 42
+
+    echo "Downloading AOCC ${resolved_version} from AMD..."
+    $fetch "$aocc_url" > "$aocc_deb"
+
+    echo "${aocc_sha256}  ${aocc_deb}" | sha256sum -c -
+
+    # Install the AOCC .deb
+    sudo_wrapper apt-get install -y "./${aocc_deb}"
+
+    cd - >/dev/null 2>&1 || true
+    rm -rf "$tmp_dir"
+
+    root=$(detect_aocc_root)
+    if [ -z "$root" ]; then
+      echo "AOCC installation completed but installation directory could not be detected." >&2
+      exit 1
+    fi
+  fi
+
+  # AOCC provides setenv_AOCC.sh to configure the environment
+  source "$root/setenv_AOCC.sh"
+
+  # Ensure standard compiler environment variables are set
+  export FC="flang"
+  export CC="clang"
+  export CXX="clang++"
+
+  # Export AOCC-related environment to subsequent steps
+  if [ -n "$GITHUB_ENV" ]; then
+    env | grep -i 'aocc\|AMD' >> "$GITHUB_ENV" || true
+  fi
+
+  echo "The AOCC flang installed is:"
+  flang --version
+}
+
+install_aocc()
+{
+  local platform=$1
+  case $platform in
+    linux*)
+      install_aocc_linux
+      ;;
+    *)
+      echo "Unsupported platform: $platform"
+      exit 1
+      ;;
+  esac
 }
 
 export_intel_vars()
@@ -715,15 +893,19 @@ install_nvidiahpc_apt()
   # install environment-modules
   install_environment_modules_apt
 
-  # to convert version format from X.Y to X-Y
-  local cversion=$(echo "$version" | tr '.' '-')
-
   # install NVIDIA HPC SDK
   echo "Installing NVIDIA HPC SDK $version..."
   curl https://developer.download.nvidia.com/hpc-sdk/ubuntu/DEB-GPG-KEY-NVIDIA-HPC-SDK | sudo_wrapper gpg --dearmor -o /usr/share/keyrings/nvidia-hpcsdk-archive-keyring.gpg
   echo 'deb [signed-by=/usr/share/keyrings/nvidia-hpcsdk-archive-keyring.gpg] https://developer.download.nvidia.com/hpc-sdk/ubuntu/amd64 /' | sudo_wrapper tee /etc/apt/sources.list.d/nvhpc.list
   sudo_wrapper apt-get update -y
-  sudo_wrapper apt-get install -y nvhpc-$cversion
+  if [ "$version" == "latest" ]; then
+    sudo_wrapper apt-get install -y nvhpc
+    version=$(ls /opt/nvidia/hpc_sdk/Linux_$(uname -m)/ | grep -E '^[0-9]+\.[0-9]+$' | sort -V | tail -1)
+  else
+    # to convert version format from X.Y to X-Y
+    local cversion=$(echo "$version" | tr '.' '-')
+    sudo_wrapper apt-get install -y nvhpc-$cversion
+  fi
   echo "NVIDIA HPC SDK $version installed."
 
   # load NVIDIA HPC SDK module

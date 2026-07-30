@@ -11,6 +11,8 @@ fi
 
 source ./setup-fortran.sh
 
+check_emulation "$compiler" "$platform"
+
 case $compiler in
   gcc)
     version=${VERSION:-latest}
@@ -25,8 +27,12 @@ case $compiler in
     install_intel $platform false
     ;;
   nvidia-hpc)
-    version=${VERSION:-25.1}
+    version=${VERSION:-latest}
     install_nvidiahpc $platform
+    ;;
+  aocc)
+    version=${VERSION:-latest}
+    install_aocc $platform
     ;;
   lfortran)
     version=${VERSION:-latest}
